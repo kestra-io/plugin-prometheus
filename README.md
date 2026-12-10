@@ -46,7 +46,9 @@
 ## What
 
 - Provides plugin components under `io.kestra.plugin.prometheus`.
-- Includes classes such as `Trigger`, `Push`, `Query`.
+- Includes classes such as `Trigger`, `Push`, `Query`, `Scrape`.
+
+`Scrape` reads an exporter's Prometheus text endpoint, parses its samples, and stores them in Kestra internal storage by default. Use `FETCH` or `FETCH_ONE` to return matching samples directly.
 
 ## Documentation
 * Full documentation can be found under: [kestra.io/docs](https://kestra.io/docs)

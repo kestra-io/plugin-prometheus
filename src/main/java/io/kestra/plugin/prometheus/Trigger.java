@@ -22,7 +22,7 @@ import lombok.*;
 import lombok.experimental.SuperBuilder;
 
 @SuperBuilder
-@ToString(exclude = {"username", "password"})
+@ToString(exclude = { "username", "password" })
 @EqualsAndHashCode
 @Getter
 @NoArgsConstructor

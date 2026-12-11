@@ -50,6 +50,9 @@ dependencies {
     annotationProcessor group: "io.kestra", name: "processor", version: kestraVersion
     compileOnly group: "io.kestra", name: "core", version: kestraVersion
     compileOnly group: "io.kestra", name: "script", version: kestraVersion
+
+    // Snappy block compression required by the remote write protocol
+    implementation "org.xerial.snappy:snappy-java:1.1.10.12"
 }
 
 
@@ -90,6 +93,9 @@ dependencies {
     testImplementation "org.junit.jupiter:junit-jupiter-engine"
     testImplementation "org.hamcrest:hamcrest"
     testImplementation "org.hamcrest:hamcrest-library"
+    testImplementation "org.wiremock:wiremock-jetty12"
+    // Decodes the WriteRequest in tests, independently of the plugin's own encoder
+    testImplementation "com.google.protobuf:protobuf-java"
 }
 
 /**********************************************************************************************************************\

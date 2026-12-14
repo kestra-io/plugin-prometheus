@@ -3,7 +3,7 @@
 ## What
 
 - Provides plugin components under `io.kestra.plugin.prometheus`.
-- Includes classes such as `Trigger`, `Push`, `Query`.
+- Includes classes such as `Trigger`, `Push`, `Query`, `Scrape`.
 
 ## Why
 
@@ -29,6 +29,8 @@ Infrastructure dependencies (Docker Compose services):
 - `io.kestra.plugin.prometheus.Push`
 - `io.kestra.plugin.prometheus.Query`
 - `io.kestra.plugin.prometheus.Trigger`
+- `io.kestra.plugin.prometheus.Scrape`
+- `io.kestra.plugin.prometheus.PrometheusTextParser` (internal text exposition parser)
 
 ### Project Structure
 

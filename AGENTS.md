@@ -3,7 +3,7 @@
 ## What
 
 - Provides plugin components under `io.kestra.plugin.prometheus`.
-- Includes classes such as `Trigger`, `Push`, `Query`, `RemoteWrite`.
+- Includes classes such as `Trigger`, `Push`, `Query`, `RemoteWrite`, `Scrape`.
 
 ## Why
 
@@ -30,6 +30,8 @@ Infrastructure dependencies (Docker Compose services):
 - `io.kestra.plugin.prometheus.Query`
 - `io.kestra.plugin.prometheus.RemoteWrite` (remote write 1.0; a self-hosted Prometheus needs `--web.enable-remote-write-receiver`)
 - `io.kestra.plugin.prometheus.Trigger`
+- `io.kestra.plugin.prometheus.Scrape`
+- `io.kestra.plugin.prometheus.PrometheusTextParser` (internal text exposition parser)
 
 ### Project Structure
 

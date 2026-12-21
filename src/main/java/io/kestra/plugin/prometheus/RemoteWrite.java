@@ -1,6 +1,11 @@
 package io.kestra.plugin.prometheus;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.UncheckedIOException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
@@ -17,6 +22,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 
 import org.xerial.snappy.Snappy;
@@ -40,6 +46,8 @@ import jakarta.validation.constraints.NotNull;
 import lombok.*;
 import lombok.experimental.SuperBuilder;
 
+import static io.kestra.core.utils.Rethrow.throwFunction;
+
 @SuperBuilder
 @ToString
 @EqualsAndHashCode
@@ -53,14 +61,16 @@ import lombok.experimental.SuperBuilder;
         A self-hosted Prometheus must run with `--web.enable-remote-write-receiver`.
 
         Each record of `from` has a `name`, optional `labels`, a `value` and an optional `timestamp` (defaults to \
-        the time the task starts). Records are sent in batches of `batchSize` samples, one request per batch, and \
+        the time the task run starts). Records are sent in batches of `batchSize` samples, one request per batch, and \
         a stored file is streamed rather than loaded whole. Samples of a series must be in timestamp order across \
         batches, as the receiver rejects out-of-order samples.
 
         A 4xx response (invalid or out-of-order samples, authentication, unknown tenant) fails the task and is \
         not worth retrying. A 5xx or 429 response fails the task as retryable: set the task `retry` property to \
         retry it with a backoff, as the protocol requires. Re-sending already accepted samples with the same \
-        timestamps is safe, since the receiver ignores identical samples."""
+        timestamps is safe, since the receiver ignores identical samples: records without a `timestamp` keep the \
+        task run start time across retry attempts. A retry that creates a new execution \
+        (`behavior: CREATE_NEW_EXECUTION`) starts a new task run, so such records are sent again at a new time."""
 )
 @Plugin(
     examples = {
@@ -159,6 +169,7 @@ public class RemoteWrite extends AbstractPrometheusConnection implements Runnabl
 
     private static final Pattern METRIC_NAME = Pattern.compile("[a-zA-Z_:][a-zA-Z0-9_:]*");
     private static final Pattern LABEL_NAME = Pattern.compile("[a-zA-Z_][a-zA-Z0-9_]*");
+    private static final Pattern EPOCH_MILLIS = Pattern.compile("-?\\d+");
     private static final String NAME_LABEL = "__name__";
     // Headers the protocol sets; the spec forbids letting users override them.
     private static final Set<String> RESERVED_HEADERS = Set.of(
@@ -169,7 +180,9 @@ public class RemoteWrite extends AbstractPrometheusConnection implements Runnabl
     @NotNull
     @Schema(
         title = "Remote write URL",
-        description = "Full URL of the receiver, for example `http://prometheus:9090/api/v1/write` or `https://mimir.example.com/api/v1/push`"
+        description = """
+            Full URL of the receiver, for example `http://prometheus:9090/api/v1/write` or \
+            `https://mimir.example.com/api/v1/push`."""
     )
     @PluginProperty(group = "connection")
     private Property<String> url;
@@ -181,7 +194,7 @@ public class RemoteWrite extends AbstractPrometheusConnection implements Runnabl
             An inline list of records, a single record, or the `kestra://` URI of a stored ION file. Each record has \
             `name` (metric name), optional `labels` (map of label name to value), `value` (a number or a numeric \
             string, including `NaN`, `+Inf` and `-Inf`) and optional `timestamp` (epoch milliseconds or an ISO-8601 \
-            date-time; defaults to the time the task starts). Labels with an empty value are dropped, as Prometheus \
+            date-time; defaults to the time the task run starts, which stays the same across retry attempts). Labels with an empty value are dropped, as Prometheus \
             treats them as absent.""",
         anyOf = { String.class, List.class, Map.class }
     )
@@ -190,7 +203,9 @@ public class RemoteWrite extends AbstractPrometheusConnection implements Runnabl
 
     @Schema(
         title = "Bearer token",
-        description = "Optional token sent as `Authorization: Bearer <token>`. Cannot be combined with `username` and `password`."
+        description = """
+            Optional token sent as `Authorization: Bearer <token>`. Cannot be combined with `username` and \
+            `password`."""
     )
     @PluginProperty(group = "connection", secret = true)
     @ToString.Exclude
@@ -198,7 +213,8 @@ public class RemoteWrite extends AbstractPrometheusConnection implements Runnabl
 
     @Schema(
         title = "Batch size",
-        description = "Maximum number of samples per request, between 1 and 100000. Defaults to 1000."
+        description = """
+            Maximum number of samples per request, between 1 and 100000. Defaults to 1000."""
     )
     @Builder.Default
     @PluginProperty(group = "advanced")
@@ -206,16 +222,22 @@ public class RemoteWrite extends AbstractPrometheusConnection implements Runnabl
 
     @Override
     public Output run(RunContext runContext) throws Exception {
-        var rUrl = URI.create(runContext.render(this.url).as(String.class).orElseThrow());
-        int rBatchSize = runContext.render(this.batchSize).as(Integer.class).orElse(DEFAULT_BATCH_SIZE);
+        var rUrl = URI.create(
+            runContext.render(this.url).as(String.class)
+                .filter(value -> !value.isBlank())
+                .orElseThrow(() -> new IllegalArgumentException(
+                    "`url` rendered to an empty value: set the remote write URL, for example http://prometheus:9090/api/v1/write"
+                ))
+        );
+        var rBatchSize = runContext.render(this.batchSize).as(Integer.class).orElse(DEFAULT_BATCH_SIZE);
         if (rBatchSize < 1 || rBatchSize > MAX_BATCH_SIZE) {
             throw new IllegalArgumentException("`batchSize` must be between 1 and " + MAX_BATCH_SIZE + ", got " + rBatchSize);
         }
 
-        Map<String, String> rHeaders = this.headers != null
+        var rHeaders = this.headers != null
             ? runContext.render(this.headers).asMap(String.class, String.class)
-            : Map.of();
-        for (String header : rHeaders.keySet()) {
+            : Map.<String, String>of();
+        for (var header : rHeaders.keySet()) {
             if (RESERVED_HEADERS.contains(header.toLowerCase(Locale.ROOT))) {
                 throw new IllegalArgumentException(
                     "Header `" + header + "` is set by the remote write protocol and cannot be overridden"
@@ -233,18 +255,23 @@ public class RemoteWrite extends AbstractPrometheusConnection implements Runnabl
         // Failed responses are classified below, to tell a retryable failure from one that is not.
         config.allowFailed(Property.ofValue(true));
 
-        long now = Instant.now().toEpochMilli();
+        var defaultTimestamp = taskRunStart(runContext);
         long samples = 0;
         int requests = 0;
         int recordIndex = 0;
 
         try (HttpClient client = new HttpClient(runContext, config.build())) {
-            for (List<Map<String, Object>> batch : Data.from(this.from).read(runContext).buffer(rBatchSize).toIterable()) {
+            var records = Data.from(this.from).read(runContext);
+            if (this.from instanceof List<?>) {
+                // Data passes an inline list of maps through as is: render each record, but never the rows of a stored file.
+                records = records.map(throwFunction(runContext::render));
+            }
+            for (var batch : records.buffer(rBatchSize).toIterable()) {
                 Map<Map<String, String>, List<RemoteWriteRequest.Sample>> series = new LinkedHashMap<>();
                 for (Map<String, Object> record : batch) {
                     recordIndex++;
                     var labels = labels(record, recordIndex);
-                    var sample = new RemoteWriteRequest.Sample(value(record, recordIndex), timestamp(record, recordIndex, now));
+                    var sample = new RemoteWriteRequest.Sample(value(record, recordIndex), timestamp(record, recordIndex, defaultTimestamp));
                     series.computeIfAbsent(labels, k -> new ArrayList<>()).add(sample);
                 }
 
@@ -272,10 +299,19 @@ public class RemoteWrite extends AbstractPrometheusConnection implements Runnabl
                     .addHeader("X-Prometheus-Remote-Write-Version", "0.1.0");
 
                 requests++;
-                HttpResponse<String> response = client.request(request.build(), String.class);
-                int status = response.getStatus().getCode();
-                if (status >= 300) {
-                    throw new IllegalStateException(failureMessage(status, response.getBody(), requests, samples));
+                var failure = new AtomicReference<String>();
+                var requestNumber = requests;
+                var accepted = samples;
+                // Consume the response while the HTTP client owns the stream, reading at most the error message.
+                client.request(request.build(), response ->
+                {
+                    var status = response.getStatus().getCode();
+                    if (status >= 300) {
+                        failure.set(failureMessage(status, readErrorBody(response), requestNumber, accepted));
+                    }
+                });
+                if (failure.get() != null) {
+                    throw new IllegalStateException(failure.get());
                 }
 
                 samples += batch.size();
@@ -307,13 +343,13 @@ public class RemoteWrite extends AbstractPrometheusConnection implements Runnabl
         var labels = new TreeMap<String, String>();
         labels.put(NAME_LABEL, name);
 
-        Object rawLabels = record.get("labels");
+        var rawLabels = record.get("labels");
         if (rawLabels != null && !(rawLabels instanceof Map)) {
             throw new IllegalArgumentException(describe(record, index) + " has `labels` that are not a map");
         }
         if (rawLabels instanceof Map<?, ?> map) {
             for (Map.Entry<?, ?> label : map.entrySet()) {
-                String labelName = String.valueOf(label.getKey());
+                var labelName = String.valueOf(label.getKey());
                 if (NAME_LABEL.equals(labelName)) {
                     throw new IllegalArgumentException(
                         describe(record, index) + " sets the `__name__` label: use `name` instead"
@@ -333,12 +369,12 @@ public class RemoteWrite extends AbstractPrometheusConnection implements Runnabl
     }
 
     private static double value(Map<String, Object> record, int index) {
-        Object value = record.get("value");
+        var value = record.get("value");
         if (value instanceof Number number) {
             return number.doubleValue();
         }
         if (value instanceof String string) {
-            String trimmed = string.trim();
+            var trimmed = string.trim();
             switch (trimmed.toLowerCase(Locale.ROOT)) {
                 case "+inf", "inf" -> {
                     return Double.POSITIVE_INFINITY;
@@ -382,7 +418,7 @@ public class RemoteWrite extends AbstractPrometheusConnection implements Runnabl
     }
 
     private static long parseTimestamp(String timestamp) {
-        if (timestamp.matches("-?\\d+")) {
+        if (EPOCH_MILLIS.matcher(timestamp).matches()) {
             return Long.parseLong(timestamp);
         }
         try {
@@ -394,6 +430,41 @@ public class RemoteWrite extends AbstractPrometheusConnection implements Runnabl
                 // A date-time without an offset is read as UTC.
                 return LocalDateTime.parse(timestamp).toInstant(ZoneOffset.UTC).toEpochMilli();
             }
+        }
+    }
+
+    private static long taskRunStart(RunContext runContext) {
+        // The task run start date stays the same across retry attempts, unlike the attempt start.
+        if (runContext.getVariables().get("taskrun") instanceof Map<?, ?> taskRun) {
+            switch (taskRun.get("startDate")) {
+                case Instant instant -> {
+                    return instant.toEpochMilli();
+                }
+                case String string -> {
+                    return parseTimestamp(string.trim());
+                }
+                case null, default -> {
+                    // No task run in this context: fall back to the current time.
+                }
+            }
+        }
+        return Instant.now().toEpochMilli();
+    }
+
+    private static String readErrorBody(HttpResponse<InputStream> response) {
+        if (response.getBody() == null) {
+            return null;
+        }
+        // Bounded, so a large response from the receiver does not end up in memory.
+        try (var reader = new InputStreamReader(response.getBody(), StandardCharsets.UTF_8)) {
+            var buffer = new char[MAX_ERROR_BODY_LENGTH + 1];
+            var length = 0;
+            for (int read; length < buffer.length && (read = reader.read(buffer, length, buffer.length - length)) != -1;) {
+                length += read;
+            }
+            return new String(buffer, 0, length);
+        } catch (IOException e) {
+            throw new UncheckedIOException("Unable to read the remote write response", e);
         }
     }
 

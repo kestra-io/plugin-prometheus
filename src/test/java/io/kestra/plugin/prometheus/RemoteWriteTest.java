@@ -5,6 +5,7 @@ import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.net.URI;
 import java.nio.file.Files;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -25,6 +26,7 @@ import io.kestra.core.models.property.Property;
 import io.kestra.core.runners.RunContext;
 import io.kestra.core.runners.RunContextFactory;
 import io.kestra.core.serializers.FileSerde;
+import io.kestra.core.utils.IdUtils;
 
 import jakarta.inject.Inject;
 
@@ -120,6 +122,70 @@ class RemoteWriteTest {
         String sample = decode(findAll(postRequestedFor(urlEqualTo(PATH))).getFirst().getBody()).getFirst().samples().getFirst();
         long timestamp = Long.parseLong(sample.substring(sample.indexOf('@') + 1));
         assertThat(timestamp, allOf(greaterThanOrEqualTo(before), lessThanOrEqualTo(after)));
+    }
+
+    @Test
+    void timestampDefaultsToTheTaskRunStartAcrossAttempts(WireMockRuntimeInfo wm) throws Exception {
+        stubFor(post(PATH).willReturn(noContent()));
+
+        var taskRunStart = Instant.parse("2026-01-01T00:00:00Z");
+        var runContext = runContextFactory.of(Map.of("taskrun", Map.of("id", IdUtils.create(), "startDate", taskRunStart)));
+        task(wm).from(Map.of("name", "flow_heartbeat", "value", 1)).build().run(runContext);
+
+        var sample = decode(findAll(postRequestedFor(urlEqualTo(PATH))).getFirst().getBody()).getFirst().samples().getFirst();
+        assertThat(sample, is("1.0@" + taskRunStart.toEpochMilli()));
+    }
+
+    @Test
+    void propertiesAndRecordsAreRendered(WireMockRuntimeInfo wm) throws Exception {
+        stubFor(post(PATH).willReturn(noContent()));
+
+        var runContext = runContextFactory.of(Map.of(
+            "base", wm.getHttpBaseUrl(),
+            "city", "paris",
+            "temperature", 18.4,
+            "at", 5000
+        ));
+
+        var output = RemoteWrite.builder()
+            .id("remote_write_" + IdUtils.create())
+            .type(RemoteWrite.class.getName())
+            .url(Property.ofExpression("{{ base }}" + PATH))
+            .from(List.of(Map.of(
+                "name", "weather_temperature_celsius",
+                "labels", Map.of("city", "{{ city }}"),
+                "value", "{{ temperature }}",
+                "timestamp", "{{ at }}"
+            )))
+            .build()
+            .run(runContext);
+
+        assertThat(output.getCount(), is(1L));
+        var series = decode(findAll(postRequestedFor(urlEqualTo(PATH))).getFirst().getBody());
+        assertThat(series, hasSize(1));
+        assertThat(series.getFirst().labels(), contains("__name__=weather_temperature_celsius", "city=paris"));
+        assertThat(series.getFirst().samples(), contains("18.4@5000"));
+    }
+
+    @Test
+    void emptyUrlFailsWithAHint(WireMockRuntimeInfo wm) {
+        var thrown = assertThrows(
+            IllegalArgumentException.class,
+            () -> task(wm).url(Property.ofExpression("{{ missing ?? '' }}")).from(Map.of("name", "up", "value", 1)).build().run(runContextFactory.of())
+        );
+        assertThat(thrown.getMessage(), containsString("`url` rendered to an empty value"));
+    }
+
+    @Test
+    void largeErrorBodyIsTruncated(WireMockRuntimeInfo wm) {
+        stubFor(post(PATH).willReturn(badRequest().withBody("x".repeat(100_000))));
+
+        var thrown = assertThrows(
+            IllegalStateException.class,
+            () -> task(wm).from(Map.of("name", "up", "value", 1)).build().run(runContextFactory.of())
+        );
+        assertThat(thrown.getMessage(), containsString("x".repeat(1000) + "..."));
+        assertThat(thrown.getMessage(), not(containsString("x".repeat(1001))));
     }
 
     @Test
@@ -246,7 +312,7 @@ class RemoteWriteTest {
 
     private static RemoteWrite.RemoteWriteBuilder<?, ?> task(WireMockRuntimeInfo wm) {
         return RemoteWrite.builder()
-            .id("remote_write")
+            .id("remote_write_" + IdUtils.create())
             .type(RemoteWrite.class.getName())
             .url(Property.ofValue(wm.getHttpBaseUrl() + PATH));
     }

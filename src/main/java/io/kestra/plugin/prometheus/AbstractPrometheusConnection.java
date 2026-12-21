@@ -12,9 +12,6 @@ import io.swagger.v3.oas.annotations.media.Schema;
 import lombok.*;
 import lombok.experimental.SuperBuilder;
 
-/**
- * Connection settings shared by the Prometheus tasks: basic auth, extra headers and HTTP client options.
- */
 @SuperBuilder
 @ToString
 @EqualsAndHashCode
@@ -26,6 +23,7 @@ public abstract class AbstractPrometheusConnection extends Task {
         description = "Optional username used for HTTP basic authentication"
     )
     @PluginProperty(secret = true, group = "connection")
+    @ToString.Exclude
     protected Property<String> username;
 
     @Schema(
@@ -33,6 +31,7 @@ public abstract class AbstractPrometheusConnection extends Task {
         description = "Optional password paired with `username` for HTTP basic authentication"
     )
     @PluginProperty(group = "connection", secret = true)
+    @ToString.Exclude
     protected Property<String> password;
 
     @Schema(
@@ -49,9 +48,6 @@ public abstract class AbstractPrometheusConnection extends Task {
     @PluginProperty(group = "advanced")
     protected HttpConfiguration options;
 
-    /**
-     * Builds the HTTP configuration from {@link #options}, adding basic auth when both credentials are set.
-     */
     protected HttpConfiguration.HttpConfigurationBuilder httpConfiguration() {
         var optionsBuilder = options != null ? options.toBuilder() : HttpConfiguration.builder();
 

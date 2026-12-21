@@ -10,6 +10,7 @@ import io.kestra.core.junit.annotations.KestraTest;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.common.FetchType;
 import io.kestra.core.runners.RunContextFactory;
+import io.kestra.core.utils.IdUtils;
 
 import jakarta.inject.Inject;
 
@@ -29,6 +30,8 @@ class RemoteWritePrometheusTest {
         String run = UUID.randomUUID().toString();
 
         RemoteWrite.Output output = RemoteWrite.builder()
+            .id("remote_write_" + IdUtils.create())
+            .type(RemoteWrite.class.getName())
             .url(Property.ofValue("http://localhost:9090/api/v1/write"))
             .from(
                 List.of(

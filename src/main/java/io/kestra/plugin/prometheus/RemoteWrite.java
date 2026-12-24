@@ -46,8 +46,6 @@ import jakarta.validation.constraints.NotNull;
 import lombok.*;
 import lombok.experimental.SuperBuilder;
 
-import static io.kestra.core.utils.Rethrow.throwFunction;
-
 @SuperBuilder
 @ToString
 @EqualsAndHashCode
@@ -261,11 +259,8 @@ public class RemoteWrite extends AbstractPrometheusConnection implements Runnabl
         int recordIndex = 0;
 
         try (HttpClient client = new HttpClient(runContext, config.build())) {
+            // Data renders inline records and leaves the rows of a stored file as they are: do not render them again.
             var records = Data.from(this.from).read(runContext);
-            if (this.from instanceof List<?>) {
-                // Data passes an inline list of maps through as is: render each record, but never the rows of a stored file.
-                records = records.map(throwFunction(runContext::render));
-            }
             for (var batch : records.buffer(rBatchSize).toIterable()) {
                 Map<Map<String, String>, List<RemoteWriteRequest.Sample>> series = new LinkedHashMap<>();
                 for (Map<String, Object> record : batch) {

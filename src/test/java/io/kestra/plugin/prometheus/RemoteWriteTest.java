@@ -14,6 +14,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.xerial.snappy.Snappy;
 
+import com.github.tomakehurst.wiremock.client.WireMock;
 import com.github.tomakehurst.wiremock.junit5.WireMockRuntimeInfo;
 import com.github.tomakehurst.wiremock.junit5.WireMockTest;
 import com.github.tomakehurst.wiremock.stubbing.Scenario;
@@ -151,12 +152,7 @@ class RemoteWriteTest {
             .id("remote_write_" + IdUtils.create())
             .type(RemoteWrite.class.getName())
             .url(Property.ofExpression("{{ base }}" + PATH))
-            .from(List.of(Map.of(
-                "name", "weather_temperature_celsius",
-                "labels", Map.of("city", "{{ city }}"),
-                "value", "{{ temperature }}",
-                "timestamp", "{{ at }}"
-            )))
+            .from(List.of(record("weather_temperature_celsius", Map.of("city", "{{ city }}"), "{{ temperature }}", "{{ at }}")))
             .build()
             .run(runContext);
 
@@ -165,6 +161,68 @@ class RemoteWriteTest {
         assertThat(series, hasSize(1));
         assertThat(series.getFirst().labels(), contains("__name__=weather_temperature_celsius", "city=paris"));
         assertThat(series.getFirst().samples(), contains("18.4@5000"));
+    }
+
+    @Test
+    void inlineExpressionsAreRenderedOnce(WireMockRuntimeInfo wm) throws Exception {
+        stubFor(post(PATH).willReturn(noContent()));
+
+        var runContext = runContextFactory.of(Map.of("text", "{{ 7 * 7 }}"));
+        var record = record("up", Map.of("note", "{{ text }}"), 1, 1000);
+        var json = "[{\"name\": \"up\", \"labels\": {\"note\": \"{{ text }}\"}, \"value\": 1, \"timestamp\": 1000}]";
+
+        for (Object from : List.of(List.of(record), record, json)) {
+            WireMock.resetAllRequests();
+
+            task(wm).from(from).build().run(runContext);
+
+            var series = decode(findAll(postRequestedFor(urlEqualTo(PATH))).getFirst().getBody()).getFirst();
+            assertThat(series.labels(), contains("__name__=up", "note={{ 7 * 7 }}"));
+            assertThat(series.samples(), contains("1.0@1000"));
+        }
+    }
+
+    @Test
+    void inlineNameValueAndTimestampAreRenderedOnce(WireMockRuntimeInfo wm) {
+        stubFor(post(PATH).willReturn(noContent()));
+
+        var variables = Map.<String, Object> of("name", "{{ 'up' }}", "label", "{{ 'zone' }}", "number", "{{ 7 * 7 }}");
+        var records = Map.of(
+            "invalid metric name", record("{{ name }}", null, 1, 1000),
+            "invalid label name '{{ 'zone' }}'", record("up", Map.of("{{ label }}", "eu"), 1, 1000),
+            "not a number: '{{ 7 * 7 }}'", record("up", null, "{{ number }}", 1000),
+            "invalid `timestamp` '{{ 7 * 7 }}'", record("up", null, 1, "{{ number }}")
+        );
+
+        records.forEach((message, record) ->
+        {
+            for (Object from : List.of(List.of(record), record)) {
+                var thrown = assertThrows(
+                    IllegalArgumentException.class,
+                    () -> task(wm).from(from).build().run(runContextFactory.of(variables))
+                );
+                assertThat(thrown.getMessage(), containsString(message));
+            }
+        });
+
+        verify(0, postRequestedFor(urlEqualTo(PATH)));
+    }
+
+    @Test
+    void storedRecordsAreNeverRendered(WireMockRuntimeInfo wm) throws Exception {
+        stubFor(post(PATH).willReturn(noContent()));
+
+        var runContext = runContextFactory.of();
+        File file = Files.createTempFile("samples", ".ion").toFile();
+        try (OutputStream out = new FileOutputStream(file)) {
+            FileSerde.write(out, record("up", Map.of("note", "{{ 7 * 7 }}"), 1, 1000));
+        }
+        URI uri = runContext.storage().putFile(file);
+
+        task(wm).from(uri.toString()).build().run(runContext);
+
+        var series = decode(findAll(postRequestedFor(urlEqualTo(PATH))).getFirst().getBody()).getFirst();
+        assertThat(series.labels(), contains("__name__=up", "note={{ 7 * 7 }}"));
     }
 
     @Test
@@ -303,6 +361,15 @@ class RemoteWriteTest {
                 .build().run(runContextFactory.of())
         );
         assertThat(auth.getMessage(), containsString("either `token` or `username`"));
+    }
+
+    private static Map<String, Object> record(String name, Map<String, Object> labels, Object value, Object timestamp) {
+        var record = new LinkedHashMap<String, Object>();
+        record.put("name", name);
+        record.put("labels", labels);
+        record.put("value", value);
+        record.put("timestamp", timestamp);
+        return record;
     }
 
     private void assertRejected(WireMockRuntimeInfo wm, Map<String, Object> record, String message) {

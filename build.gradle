@@ -52,7 +52,7 @@ dependencies {
     compileOnly group: "io.kestra", name: "script", version: kestraVersion
 
     // Snappy block compression required by the remote write protocol
-    implementation "org.xerial.snappy:snappy-java:1.1.10.12"
+    implementation "org.xerial.snappy:snappy-java:1.1.10.13"
 }
 
 
